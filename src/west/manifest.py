@@ -404,6 +404,13 @@ class _import_ctx(NamedTuple):
     # Like 'projects', for 'manifest: external-projects:'.
     external_projects: dict[str, 'ExternalProject']
 
+    # The names of the projects with "userdata: {external: <path>}"
+    # which are external projects; the others are regular projects.
+    # None (all) in the repository of the top-level manifest. For an
+    # import from a project, the names of its
+    # "userdata: {import-externals: [...]}".
+    userdata_externals: frozenset[str] | None
+
     # The project filters we should apply while resolving imports. We
     # try to load this only once from the 'manifest.project-filter'
     # configuration option.
@@ -1187,7 +1194,9 @@ class Project:
 
 
 class ExternalProject(Project):
-    '''A project from ``external-projects:`` in the manifest.
+    '''A project from ``external-projects:`` in the manifest, or from
+    ``projects:`` with ``userdata: {external: <path>}`` (other west
+    versions see a regular project there).
 
     West does not clone or update it, and it is not in
     `Manifest.projects`, but `Manifest.get_projects` returns it. West
@@ -1195,7 +1204,15 @@ class ExternalProject(Project):
     from git.
 
     In the manifest, ``path:`` is relative to the manifest file's
-    folder. Here, ``path`` is relative to topdir, like `Project.path`.
+    folder. With ``userdata: {external: <path>}``, <path> is relative
+    to the repository of the manifest file, and ``path:`` is ignored.
+    Here, ``path`` is relative to topdir, like `Project.path`.
+
+    ``userdata: {external: <path>}`` applies in the repository of the
+    top-level manifest. In a manifest imported from a project, it only
+    applies to the projects named in ``userdata: {import-externals:
+    [...]}`` of that project; the others are regular projects at their
+    ``path:``.
     '''
 
     def __repr__(self):
@@ -1212,6 +1229,38 @@ class ExternalProject(Project):
 
 
 _EXTERNAL_PROJECT_KEYS = ('name', 'description', 'west-commands', 'groups', 'userdata')
+
+
+def _userdata_external(pd: dict) -> str | None:
+    # A project of "projects:" with "userdata: {external: <path>}" is an
+    # external project for this west, at <path> in the repository of the
+    # manifest file. Other west versions see a regular project at its
+    # "path:". Return <path>, or None.
+    userdata = pd.get('userdata')
+    if not isinstance(userdata, dict) or 'external' not in userdata:
+        return None
+    external = userdata['external']
+    if not isinstance(external, str) or not external:
+        raise MalformedManifest(
+            f'project {pd.get("name")}: "userdata: external:" must be a path, not {external!r}'
+        )
+    return external
+
+
+def _userdata_externals(project: 'Project') -> frozenset[str]:
+    # The project names of "userdata: {import-externals: [...]}" of a project
+    # with an import: these projects of the imported manifest with
+    # "userdata: {external: <path>}" are external projects.
+    userdata = project.userdata
+    if not isinstance(userdata, dict) or 'import-externals' not in userdata:
+        return frozenset()
+    names = userdata['import-externals']
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        raise MalformedManifest(
+            f'project {project.name}: "userdata: import-externals:" must be a list of '
+            f'project names, not {names!r}'
+        )
+    return frozenset(names)
 
 
 # FIXME: this whole class should just go away. See #327.
@@ -2101,6 +2150,7 @@ class Manifest:
         return _import_ctx(
             projects={},
             external_projects={},
+            userdata_externals=None,
             project_filter=project_filter,
             group_filter_q=deque(),
             manifest_west_commands=[],
@@ -2454,6 +2504,8 @@ class Manifest:
         have_imports = []
         names = set()
         for pd in manifest['projects']:
+            if self._is_userdata_external(pd):
+                continue  # see _load_external_projects()
             project = self._load_project(pd, url_bases, defaults)
             name = project.name
 
@@ -2631,8 +2683,12 @@ class Manifest:
         # Return their imports.
 
         have_imports = []
-        names = {pd['name'] for pd in manifest['projects']}
-        for epd in manifest.get('external-projects') or []:
+        names = {pd['name'] for pd in manifest['projects'] if not self._is_userdata_external(pd)}
+        epds = [
+            *(manifest.get('external-projects') or []),
+            *(pd for pd in manifest['projects'] if self._is_userdata_external(pd)),
+        ]
+        for epd in epds:
             project = self._load_external_project(epd)
             name = project.name
 
@@ -2656,6 +2712,12 @@ class Manifest:
 
         return have_imports
 
+    def _is_userdata_external(self, pd: dict) -> bool:
+        if _userdata_external(pd) is None:
+            return False
+        externals = self._ctx.userdata_externals
+        return externals is None or pd['name'] in externals
+
     def _load_external_project(self, epd: dict) -> ExternalProject:
         # epd = external project data from the manifest
 
@@ -2663,14 +2725,17 @@ class Manifest:
         if name == 'manifest':
             self._malformed('no external project can be named "manifest"')
 
-        # The path is relative to the folder of the manifest file. If
-        # the data come from git, use the project folder instead.
-        raw_path = epd['path']
-        manifest_dir = (
-            self._ctx.current_abspath.parent
-            if self._ctx.current_abspath
-            else self._ctx.current_repo_abspath
-        )
+        # The path is relative to the folder of the manifest file (of
+        # "external-projects:"), or to the repository of the manifest
+        # file (of "userdata: {external: <path>}"). If the data come
+        # from git, use the project folder instead.
+        userdata_path = _userdata_external(epd)
+        raw_path = userdata_path or epd['path']
+        manifest_dir: Path | None
+        if self._ctx.current_abspath and userdata_path is None:
+            manifest_dir = self._ctx.current_abspath.parent
+        else:
+            manifest_dir = self._ctx.current_repo_abspath
         if self.topdir and manifest_dir:
             path = os.path.relpath(os.path.normpath(manifest_dir / raw_path), self.topdir)
         else:
@@ -2852,6 +2917,7 @@ class Manifest:
             current_relpath=None,
             current_data=data,
             current_repo_abspath=(Path(project.abspath) if project.abspath else None),
+            userdata_externals=_userdata_externals(project),
             # If the manifest data we imported from the project has
             # west commands, they logically belong to 'project'.
             # We therefore use a separate list for tracking them

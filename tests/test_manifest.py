@@ -912,6 +912,86 @@ def test_external_projects_get_projects(manifest_repo):
     assert 'ext' not in [p.name for p in uncloned]
 
 
+def setup_userdata_external(manifest_repo, userdata):
+    # The top-level manifest imports the external project "sub", which
+    # has two projects with "userdata: {external: <path>}".
+    mr = Path(manifest_repo)
+    (mr / 'sub').mkdir()
+    (mr / 'sub' / 'west.yml').write_text('''\
+    manifest:
+      projects:
+      - name: p1
+        url: u1
+        revision: r1
+        userdata: {external: vendored/p1}
+      - name: p2
+        url: u2
+        userdata: {external: vendored/p2}
+    ''')
+    (mr / 'west.yml').write_text(f'''\
+    manifest:
+      projects:
+      - name: sub
+        url: u
+        path: ignored
+        import: true
+        userdata: {userdata}
+    ''')
+
+
+def test_userdata_external(manifest_repo):
+    # It applies in the top-level manifest only. The projects of the
+    # imported manifest are regular projects.
+    setup_userdata_external(manifest_repo, '{external: sub}')
+    m = MF()
+
+    assert {p.name: p.path for p in m.external_projects} == {'sub': 'mp/sub'}
+    assert [(p.name, p.path, p.url) for p in m.projects[1:]] == [
+        ('p1', 'p1', 'u1'),
+        ('p2', 'p2', 'u2'),
+    ]
+
+
+def test_userdata_import_externals(manifest_repo):
+    # The importing project can opt in, by project name.
+    setup_userdata_external(manifest_repo, '{external: sub, import-externals: [p1]}')
+    m = MF()
+
+    assert {p.name: p.path for p in m.external_projects} == {
+        'sub': 'mp/sub',
+        'p1': 'mp/sub/vendored/p1',
+    }
+    assert [p.name for p in m.projects[1:]] == ['p2']
+
+
+def test_userdata_external_self_import(manifest_repo):
+    # Submanifests of the top-level manifest count as top-level. The
+    # path is relative to the repository, not to the submanifest.
+    mr = Path(manifest_repo)
+    (mr / 'dir').mkdir()
+    (mr / 'dir' / 'sub.yml').write_text(
+        'manifest:\n  projects:\n  - {name: p, url: u, userdata: {external: vendored/p}}\n'
+    )
+    (mr / 'west.yml').write_text('manifest:\n  self:\n    import: dir/sub.yml\n')
+    m = MF()
+
+    assert m.projects[1:] == []
+    assert m.get_projects(['p'])[0].path == 'mp/vendored/p'
+
+
+@pytest.mark.parametrize('external', ['1', "''", '[a]', 'null'])
+def test_userdata_external_invalid(external):
+    with pytest.raises(MalformedManifest, match='must be a path'):
+        M(f'  projects: [{{name: p, url: u, userdata: {{external: {external}}}}}]')
+
+
+@pytest.mark.parametrize('names', ['p1', '[1]', "['']", '{a: b}'])
+def test_userdata_import_externals_invalid(manifest_repo, names):
+    setup_userdata_external(manifest_repo, f'{{external: sub, import-externals: {names}}}')
+    with pytest.raises(MalformedManifest, match='must be a list of project names'):
+        MF()
+
+
 #########################################
 # Tests for the manifest repository
 
