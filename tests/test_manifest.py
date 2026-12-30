@@ -43,6 +43,7 @@ from west.manifest import (
     _VALID_SCHEMA_VERS,
     MANIFEST_PROJECT_INDEX,
     SCHEMA_VERSION,
+    ExternalProject,
     ImportFlag,
     MalformedManifest,
     Manifest,
@@ -738,6 +739,293 @@ def test_no_projects():
       path: foo
     ''')
     assert len(m.projects) == 1  # just ManifestProject
+
+
+#########################################
+# External projects
+
+
+def test_external_projects(manifest_repo):
+    mr = Path(manifest_repo)
+    # An external project has its keys, but is not in projects.
+    (mr / 'sub').mkdir()
+    (mr / 'sub' / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - name: in-sub
+        path: moduleB
+    ''')
+    (mr / 'west.yml').write_text('''\
+    manifest:
+      self:
+        import: sub/west.yml
+      external-projects:
+      - name: ext
+        path: moduleA
+        description: an external project
+        west-commands: west-commands.yml
+        groups: [g]
+        userdata: {key: value}
+      - name: sibling
+        path: ../sibling
+    ''')
+    m = MF()
+
+    assert m.projects[1:] == []
+    ext = m.get_external_project('ext')
+    assert isinstance(ext, ExternalProject)
+    assert ext.as_dict() == {
+        'name': 'ext',
+        'description': 'an external project',
+        'west-commands': 'west-commands.yml',
+        'groups': ['g'],
+        'userdata': {'key': 'value'},
+        'path': 'mp/moduleA',
+    }
+    # The path is relative to the manifest file that has it.
+    assert {p.name: p.path for p in m.external_projects} == {
+        'in-sub': 'mp/sub/moduleB',
+        'ext': 'mp/moduleA',
+        'sibling': 'sibling',
+    }
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        'external-projects: [{name: x}]',
+        'external-projects: [{path: x}]',
+        'external-projects: [{name: manifest, path: x}]',
+        'external-projects: [{name: x, path: a}, {name: x, path: b}]',
+        'external-projects: [{name: x, path: ../x}]',
+        'external-projects: [{name: x, path: .west/x}]',
+        'external-projects: [{name: x, path: x, groups: [-g]}]',
+        'external-projects: [{name: x, path: x, groups: [g], import: true}]',
+        'projects: [{name: x, url: u}]\n  external-projects: [{name: x, path: y}]',
+        'projects: [{name: p, url: u, path: x}]\n  external-projects: [{name: x, path: x}]',
+    ],
+)
+def test_external_project_invalid(content):
+    with pytest.raises(MalformedManifest):
+        M('  ' + content)
+
+
+@pytest.mark.parametrize(
+    'imp, expected',
+    [
+        ('true', ['p1', 'p2']),
+        ('sub.yml', ['p3']),
+        ('subdir', ['p3']),
+        ('[sub.yml, west.yml]', ['p3', 'p1', 'p2']),
+        ('{name-allowlist: [p2]}', ['p2']),
+    ],
+)
+def test_external_project_import(manifest_repo, imp, expected):
+    mr = Path(manifest_repo)
+    # The import is read from the folder; it needs no git.
+    ext = mr / 'ext'
+    (ext / 'subdir').mkdir(parents=True)
+    (mr / 'west.yml').write_text(f'''\
+    manifest:
+      external-projects:
+      - name: ext
+        path: ext
+        west-commands: west-commands.yml
+        import: {imp}
+    ''')
+    (ext / 'west.yml').write_text('''\
+    manifest:
+      self:
+        west-commands: more-commands.yml
+      projects:
+      - {name: p1, url: u1}
+      - {name: p2, url: u2}
+      external-projects:
+      - {name: nested, path: nested}
+    ''')
+    sub = 'manifest:\n  projects:\n  - {name: p3, url: u3}\n'
+    (ext / 'sub.yml').write_text(sub)
+    (ext / 'subdir' / 'sub.yml').write_text(sub)
+    m = MF()
+
+    assert [p.name for p in m.projects[1:]] == expected
+    if 'p1' in expected:
+        ext_project = m.get_external_project('ext')
+        assert ext_project.west_commands == ['west-commands.yml', 'more-commands.yml']
+        assert m.get_external_project('nested').path == 'mp/ext/nested'
+
+    # Like for projects, IGNORE_PROJECTS skips the import.
+    assert MF(import_flags=ImportFlag.IGNORE_PROJECTS).projects[1:] == []
+
+
+def test_external_project_name_wins_over_import(manifest_repo):
+    # Projects and external projects share their names. The first
+    # definition wins, also over projects from imports.
+    mr = Path(manifest_repo)
+    (mr / 'ext').mkdir()
+    (mr / 'ext' / 'west.yml').write_text('manifest:\n  projects:\n  - {name: p1, url: u1}\n')
+    (mr / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - {name: ext, path: ext, import: true}
+      - {name: p1, path: vendored-p1}
+    ''')
+    m = MF()
+
+    assert m.projects[1:] == []
+    assert m.get_external_project('p1').path == 'mp/vendored-p1'
+
+
+def test_external_project_import_errors(manifest_repo):
+    mr = Path(manifest_repo)
+    (mr / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - {name: ext, path: ext, import: missing.yml}
+    ''')
+    with pytest.raises(MalformedManifest):
+        MF()
+
+    # Without topdir, there is no folder to read from.
+    with pytest.raises(ManifestImportFailed):
+        M('  external-projects: [{name: ext, path: ext, import: true}]')
+
+
+def test_external_projects_get_projects(manifest_repo):
+    # get_projects() does not return external projects.
+    (Path(manifest_repo) / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - {name: ext, path: libs/ext}
+      projects:
+      - {name: p1, url: u1}
+    ''')
+    m = MF()
+
+    assert [p.name for p in m.get_projects([])] == ['manifest', 'p1']
+    ext = m.external_projects[0]
+    for pid in ['ext', ext.abspath, Path(ext.abspath)]:
+        with pytest.raises(ValueError) as e:
+            m.get_projects([pid])
+        assert e.value.args == ([pid], [])
+        assert m.get_external_project(pid) is ext
+    assert m.get_external_project(ext.abspath, allow_paths=False) is None
+    assert m.get_external_project('p1') is None
+
+
+def test_external_projects_as_dict(manifest_repo):
+    # The resolved manifest gives the same external projects, also those
+    # from imports and from userdata.
+    mr = Path(manifest_repo)
+    (mr / 'ext').mkdir()
+    (mr / 'west.yml').write_text('''\
+    manifest:
+      group-filter: [-g]
+      external-projects:
+      - {name: ext, path: ext, import: true}
+      - {name: sibling, path: ../sibling, groups: [g]}
+      projects:
+      - {name: p, url: u, userdata: {external: vendored/p}}
+    ''')
+    (mr / 'ext' / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - {name: nested, path: nested, userdata: {external: not-used}}
+    ''')
+    m = MF()
+    paths = {p.name: p.path for p in m.external_projects}
+    assert paths == {
+        'ext': 'mp/ext',
+        'sibling': 'sibling',
+        'p': 'mp/vendored/p',
+        'nested': 'mp/ext/nested',
+    }
+
+    active = m.as_dict(active_only=True)['manifest']['external-projects']
+    assert 'sibling' not in [p['name'] for p in active]
+
+    (mr / 'west.yml').write_text(m.as_yaml())
+    assert {p.name: p.path for p in MF().external_projects} == paths
+
+
+def setup_userdata_external(manifest_repo, userdata):
+    # The top-level manifest imports the external project "sub", which
+    # has two projects with "userdata: {external: <path>}".
+    mr = Path(manifest_repo)
+    (mr / 'sub').mkdir()
+    (mr / 'sub' / 'west.yml').write_text('''\
+    manifest:
+      projects:
+      - name: p1
+        url: u1
+        revision: r1
+        userdata: {external: vendored/p1}
+      - name: p2
+        url: u2
+        userdata: {external: vendored/p2}
+    ''')
+    (mr / 'west.yml').write_text(f'''\
+    manifest:
+      projects:
+      - name: sub
+        url: u
+        path: ignored
+        import: true
+        userdata: {userdata}
+    ''')
+
+
+def test_userdata_external(manifest_repo):
+    # It applies in the top-level manifest only. The projects of the
+    # imported manifest are regular projects.
+    setup_userdata_external(manifest_repo, '{external: sub}')
+    m = MF()
+
+    assert {p.name: p.path for p in m.external_projects} == {'sub': 'mp/sub'}
+    assert [(p.name, p.path, p.url) for p in m.projects[1:]] == [
+        ('p1', 'p1', 'u1'),
+        ('p2', 'p2', 'u2'),
+    ]
+
+
+def test_userdata_import_externals(manifest_repo):
+    # The importing project can opt in, by project name.
+    setup_userdata_external(manifest_repo, '{external: sub, import-externals: [p1]}')
+    m = MF()
+
+    assert {p.name: p.path for p in m.external_projects} == {
+        'sub': 'mp/sub',
+        'p1': 'mp/sub/vendored/p1',
+    }
+    assert [p.name for p in m.projects[1:]] == ['p2']
+
+
+def test_userdata_external_self_import(manifest_repo):
+    # Submanifests of the top-level manifest count as top-level. The
+    # path is relative to the repository, not to the submanifest.
+    mr = Path(manifest_repo)
+    (mr / 'dir').mkdir()
+    (mr / 'dir' / 'sub.yml').write_text(
+        'manifest:\n  projects:\n  - {name: p, url: u, userdata: {external: vendored/p}}\n'
+    )
+    (mr / 'west.yml').write_text('manifest:\n  self:\n    import: dir/sub.yml\n')
+    m = MF()
+
+    assert m.projects[1:] == []
+    assert m.get_external_project('p').path == 'mp/vendored/p'
+
+
+@pytest.mark.parametrize('external', ['1', "''", '[a]', 'null'])
+def test_userdata_external_invalid(external):
+    with pytest.raises(MalformedManifest, match='must be a path'):
+        M(f'  projects: [{{name: p, url: u, userdata: {{external: {external}}}}}]')
+
+
+@pytest.mark.parametrize('names', ['p1', '[1]', "['']", '{a: b}'])
+def test_userdata_import_externals_invalid(manifest_repo, names):
+    setup_userdata_external(manifest_repo, f'{{external: sub, import-externals: {names}}}')
+    with pytest.raises(MalformedManifest, match='must be a list of project names'):
+        MF()
 
 
 #########################################

@@ -58,7 +58,7 @@ QUAL_REFS_WEST = 'refs/west/'
 #: v1.0.x, so that users can say "I want schema version 1" instead of
 #: having to keep using '0.13', which was the previous version this
 #: changed.)
-SCHEMA_VERSION = '1.2'
+SCHEMA_VERSION = '1.3'
 # MAINTAINERS:
 #
 # - Make sure to update _VALID_SCHEMA_VERS if you change this.
@@ -215,6 +215,7 @@ _VALID_SCHEMA_VERS = [
     '0.12',
     '0.13',
     '1.0',
+    '1.2',
     SCHEMA_VERSION,
 ]
 
@@ -399,6 +400,16 @@ class _import_ctx(NamedTuple):
     # contains a name which is already present here, we ignore that
     # element.
     projects: dict[str, 'Project']
+
+    # Like 'projects', for 'manifest: external-projects:'.
+    external_projects: dict[str, 'ExternalProject']
+
+    # The names of the projects with "userdata: {external: <path>}"
+    # which are external projects; the others are regular projects.
+    # None (all) in the repository of the top-level manifest. For an
+    # import from a project, the names of its
+    # "userdata: {import-externals: [...]}".
+    userdata_externals: frozenset[str] | None
 
     # The project filters we should apply while resolving imports. We
     # try to load this only once from the 'manifest.project-filter'
@@ -1182,6 +1193,77 @@ class Project:
         return [f.decode(encoding).split('\t', 1)[1] for f in out.split(b'\x00') if f]
 
 
+class ExternalProject(Project):
+    '''A project from ``external-projects:`` in the manifest, or from
+    ``projects:`` with ``userdata: {external: <path>}`` (other west
+    versions see a regular project there).
+
+    West does not clone or update it, and it is not in
+    `Manifest.projects` or `Manifest.get_projects`. Use
+    `Manifest.external_projects` or `Manifest.get_external_project`.
+    West reads its ``west-commands:`` and ``import:`` from its folder,
+    not from git.
+
+    In the manifest, ``path:`` is relative to the manifest file's
+    folder. With ``userdata: {external: <path>}``, <path> is relative
+    to the repository of the manifest file, and ``path:`` is ignored.
+    Here, ``path`` is relative to topdir, like `Project.path`.
+
+    ``userdata: {external: <path>}`` applies in the repository of the
+    top-level manifest. In a manifest imported from a project, it only
+    applies to the projects named in ``userdata: {import-externals:
+    [...]}`` of that project; the others are regular projects at their
+    ``path:``.
+    '''
+
+    def __repr__(self):
+        return f'ExternalProject("{self.name}", path={self.path!r}, topdir={self.topdir!r})'
+
+    def __str__(self):
+        return f'<ExternalProject {self.name} ({self.abspath or self.path!r})>'
+
+    def as_dict(self) -> dict:
+        '''Like `Project.as_dict`, with only the keys of an external project.'''
+        ret = {k: v for k, v in super().as_dict().items() if k in _EXTERNAL_PROJECT_KEYS}
+        ret['path'] = self.path
+        return ret
+
+
+_EXTERNAL_PROJECT_KEYS = ('name', 'description', 'west-commands', 'groups', 'userdata')
+
+
+def _userdata_external(pd: dict) -> str | None:
+    # A project of "projects:" with "userdata: {external: <path>}" is an
+    # external project for this west, at <path> in the repository of the
+    # manifest file. Other west versions see a regular project at its
+    # "path:". Return <path>, or None.
+    userdata = pd.get('userdata')
+    if not isinstance(userdata, dict) or 'external' not in userdata:
+        return None
+    external = userdata['external']
+    if not isinstance(external, str) or not external:
+        raise MalformedManifest(
+            f'project {pd.get("name")}: "userdata: external:" must be a path, not {external!r}'
+        )
+    return external
+
+
+def _userdata_externals(project: 'Project') -> frozenset[str]:
+    # The project names of "userdata: {import-externals: [...]}" of a project
+    # with an import: these projects of the imported manifest with
+    # "userdata: {external: <path>}" are external projects.
+    userdata = project.userdata
+    if not isinstance(userdata, dict) or 'import-externals' not in userdata:
+        return frozenset()
+    names = userdata['import-externals']
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        raise MalformedManifest(
+            f'project {project.name}: "userdata: import-externals:" must be a list of '
+            f'project names, not {names!r}'
+        )
+    return frozenset(names)
+
+
 # FIXME: this whole class should just go away. See #327.
 class ManifestProject(Project):
     '''Represents the manifest repository as a `Project`.
@@ -1564,6 +1646,8 @@ class Manifest:
 
         # This backs the projects() property.
         self._projects: list[Project] = []
+        # This backs the external_projects() property.
+        self._external_projects: dict[str, ExternalProject] = {}
         # The final set of groups which are explicitly disabled in
         # this manifest data, after resolving imports. This is used
         # as an optimization in is_active().
@@ -1630,6 +1714,9 @@ class Manifest:
         attribute is returned as a list. Otherwise, the returned list
         has projects in the same order as *project_ids*.
 
+        External projects are not returned, and their IDs are unknown.
+        Use `external_projects` or `get_external_project` for them.
+
         ``ValueError`` is raised if:
 
             - *project_ids* contains unknown project IDs
@@ -1684,6 +1771,37 @@ class Manifest:
             raise ValueError(unknown, uncloned)
         return ret
 
+    def get_external_project(
+        self, project_id: PathType, allow_paths: bool = True
+    ) -> ExternalProject | None:
+        '''Get the external project with the name or path *project_id*,
+        or None. Names are matched first, like in `get_projects`.
+
+        :param project_id: name, or (absolute or relative) path
+        :param allow_paths: if false, *project_id* is a name, not a path
+        '''
+        if isinstance(project_id, str):
+            if project_id in self._external_projects:
+                return self._external_projects[project_id]
+            if project_id in self._projects_by_name:
+                return None
+
+        if allow_paths:
+            rpath = Path(project_id).resolve()
+            for project in self.external_projects:
+                if project.abspath and Path(project.abspath).resolve() == rpath:
+                    return project
+
+        return None
+
+    def _external_as_dict(self, project: ExternalProject) -> dict:
+        # In the manifest, the path is relative to the manifest file.
+        ret = project.as_dict()
+        if project.abspath and self.abspath:
+            path = os.path.relpath(project.abspath, Path(self.abspath).parent)
+            ret['path'] = Path(path).as_posix()
+        return ret
+
     def _as_dict_helper(
         self,
         pdict: Callable[[Project], dict] | None = None,
@@ -1699,6 +1817,11 @@ class Manifest:
         projects = list(self.projects)
         del projects[MANIFEST_PROJECT_INDEX]
         project_dicts = [pdict(p) for p in projects if pfilter is None or pfilter(p)]
+        external_dicts = [
+            self._external_as_dict(p)
+            for p in self.external_projects
+            if pfilter is None or pfilter(p)
+        ]
 
         # This relies on insertion-ordered dictionaries for
         # predictability, which is a CPython 3.6 implementation detail
@@ -1718,6 +1841,8 @@ class Manifest:
         if self.group_filter:
             r['manifest']['group-filter'] = self.group_filter
         r['manifest']['projects'] = project_dicts
+        if external_dicts:
+            r['manifest']['external-projects'] = external_dicts
         r['manifest']['self'] = self.projects[MANIFEST_PROJECT_INDEX].as_dict()
 
         return r
@@ -1742,6 +1867,7 @@ class Manifest:
 
         The value is "frozen" in that all project revisions are the
         full SHAs pointed to by `QUAL_MANIFEST_REV_BRANCH` references.
+        External projects have no revision, so they are not frozen.
 
         Like `as_dict`, the result is stamped with the current
         `SCHEMA_VERSION`.
@@ -1821,6 +1947,12 @@ class Manifest:
         (or resolution order if the manifest contains imports).
         '''
         return self._projects
+
+    @property
+    def external_projects(self) -> list[ExternalProject]:
+        '''The `ExternalProject` objects of the manifest. They are not in
+        `projects`, and `get_projects` does not return them.'''
+        return list(self._external_projects.values())
 
     def is_active(self, project: Project, extra_filter: Iterable[str] | None = None) -> bool:
         '''Is a project active?
@@ -2055,6 +2187,8 @@ class Manifest:
 
         return _import_ctx(
             projects={},
+            external_projects={},
+            userdata_externals=None,
             project_filter=project_filter,
             group_filter_q=deque(),
             manifest_west_commands=[],
@@ -2109,7 +2243,13 @@ class Manifest:
         # projects and group-filter values.
         url_bases = {r['name']: r['url-base'] for r in manifest_data.get('remotes', [])}
         defaults = self._load_defaults(manifest_data.get('defaults', {}), url_bases)
+        # Projects and external projects share their names; the first
+        # definition wins. Add the external projects first, so they win
+        # over projects from the imports of this manifest's projects.
+        external_imports = self._load_external_projects(manifest_data)
         self._init_load_projects(manifest_data, url_bases, defaults)
+        for project, imp in external_imports:
+            self._import_from_project(project, imp)
 
         # The manifest is resolved; perform post-resolution validation.
         self._check_paths_are_unique()
@@ -2140,6 +2280,8 @@ class Manifest:
                         assert p.abspath
 
                     self._projects_by_rpath[Path(p.abspath).resolve()] = p
+
+            self._external_projects = dict(self._ctx.external_projects)
 
             # Update self.group_filter
             #
@@ -2400,6 +2542,8 @@ class Manifest:
         have_imports = []
         names = set()
         for pd in manifest['projects']:
+            if self._is_userdata_external(pd):
+                continue  # see _load_external_projects()
             project = self._load_project(pd, url_bases, defaults)
             name = project.name
 
@@ -2570,6 +2714,99 @@ class Manifest:
 
         return ret
 
+    def _load_external_projects(
+        self, manifest: dict[str, Any]
+    ) -> list[tuple[ExternalProject, Any]]:
+        # Add the external projects to self._ctx.external_projects.
+        # Return their imports.
+
+        have_imports = []
+        names = {pd['name'] for pd in manifest['projects'] if not self._is_userdata_external(pd)}
+        epds = [
+            *((epd, None) for epd in manifest.get('external-projects') or []),
+            *(
+                (pd, _userdata_external(pd))
+                for pd in manifest['projects']
+                if self._is_userdata_external(pd)
+            ),
+        ]
+        for epd, userdata_path in epds:
+            project = self._load_external_project(epd, userdata_path)
+            name = project.name
+
+            if name in names:
+                self._malformed(
+                    f'external project name {name} used twice in '
+                    + (self.abspath or 'the same manifest')
+                )
+            names.add(name)
+
+            if name in self._ctx.external_projects or name in self._ctx.projects:
+                continue
+            self._ctx.external_projects[name] = project
+
+            imp = epd.get('import')
+            if imp:
+                if self._ctx.import_flags & (ImportFlag.IGNORE | ImportFlag.IGNORE_PROJECTS):
+                    _logger.debug(f'external project {project}: ignored import ({imp})')
+                else:
+                    have_imports.append((project, imp))
+
+        return have_imports
+
+    def _is_userdata_external(self, pd: dict) -> bool:
+        if _userdata_external(pd) is None:
+            return False
+        externals = self._ctx.userdata_externals
+        return externals is None or pd['name'] in externals
+
+    def _load_external_project(self, epd: dict, userdata_path: str | None) -> ExternalProject:
+        # epd = external project data from the manifest
+        # userdata_path = <path> of "userdata: {external: <path>}" if epd
+        # is from "projects:", None if it is from "external-projects:"
+
+        name = epd['name']
+        if name == 'manifest':
+            self._malformed('no external project can be named "manifest"')
+
+        # The path is relative to the folder of the manifest file (of
+        # "external-projects:"), or to the repository of the manifest
+        # file (of "userdata: {external: <path>}"). If the data come
+        # from git, use the project folder instead.
+        raw_path = userdata_path or epd['path']
+        manifest_dir: Path | None
+        if self._ctx.current_abspath and userdata_path is None:
+            manifest_dir = self._ctx.current_abspath.parent
+        else:
+            manifest_dir = self._ctx.current_repo_abspath
+        if self.topdir and manifest_dir:
+            path = os.path.relpath(os.path.normpath(manifest_dir / raw_path), self.topdir)
+        else:
+            path = os.path.normpath(raw_path)
+        path = Path(path).as_posix()
+
+        # Like for projects: the path must stay in the workspace.
+        if path[0] in '/\\' or os.path.isabs(path) or path.startswith('..'):
+            self._malformed(f'external project "{name}" path "{raw_path}" is not in the workspace')
+        if Path(path).parts[:1] == (util.WEST_DIR,):
+            self._malformed(f'external project "{name}" path "{raw_path}" is in {util.WEST_DIR}')
+
+        raw_groups = epd.get('groups') or []
+        self._validate_project_groups(name, raw_groups)
+        if raw_groups and epd.get('import'):
+            self._malformed(f'external project {name}: "groups" cannot be combined with "import"')
+
+        return ExternalProject(
+            name,
+            url='',
+            description=epd.get('description'),
+            path=path,
+            west_commands=epd.get('west-commands'),
+            topdir=self.topdir,
+            groups=[str(group) for group in raw_groups],
+            userdata=epd.get('userdata'),
+        )
+
     def _validate_project_groups(self, project_name: str, raw_groups: list[RawGroupType]):
         for raw_group in raw_groups:
             if not is_group(raw_group):
@@ -2723,6 +2960,7 @@ class Manifest:
             current_relpath=None,
             current_data=data,
             current_repo_abspath=(Path(project.abspath) if project.abspath else None),
+            userdata_externals=_userdata_externals(project),
             # If the manifest data we imported from the project has
             # west commands, they logically belong to 'project'.
             # We therefore use a separate list for tracking them
@@ -2755,6 +2993,8 @@ class Manifest:
         project.west_commands = _west_commands_merge(project.west_commands, west_commands_to_merge)
 
     def _import_content_from_project(self, project: Project, path: str) -> ImportedContentType:
+        if isinstance(project, ExternalProject):
+            return self._import_content_from_external_project(project, path)
         if not (self._ctx.import_flags & ImportFlag.FORCE_PROJECTS) and project.is_cloned():
             try:
                 return _manifest_content_at(project, path, Manifest.encoding)
@@ -2773,6 +3013,27 @@ class Manifest:
             # We need to clone this project, or we were specifically
             # asked to use the importer.
             return self._ctx.project_importer(project, path)
+
+    def _import_content_from_external_project(
+        self, project: ExternalProject, path: str
+    ) -> ImportedContentType:
+        # West does not manage external projects with git, so read
+        # the file or folder from disk.
+        if project.abspath is None:
+            raise ManifestImportFailed(project, path)
+
+        pathobj = Path(project.abspath) / path
+        if util.escapes_directory(pathobj, project.abspath):
+            self._malformed(f'{project.name_and_path}: import {path} is not in the project')
+        if pathobj.is_dir():
+            return [
+                f.read_text(encoding=Manifest.encoding)
+                for f in sorted(pathobj.iterdir())
+                if _is_yml(f)
+            ]
+        if not pathobj.is_file():
+            self._malformed(f'{project.name_and_path}: import {path}: file not found')
+        return pathobj.read_text(encoding=Manifest.encoding)
 
     def _load_imap(self, imp: dict, src: str) -> _import_map:
         # Convert a parsed self or project import value from YAML into
@@ -2823,7 +3084,10 @@ class Manifest:
         # Add the project to our map if we don't already know about it.
         # Return the result.
 
-        if project.name not in self._ctx.projects:
+        if (
+            project.name not in self._ctx.projects
+            and project.name not in self._ctx.external_projects
+        ):
             self._check_project_name(project)
             self._ctx.projects[project.name] = project
             _logger.debug(
@@ -2865,7 +3129,7 @@ class Manifest:
 
     def _check_paths_are_unique(self) -> None:
         ppaths: dict[Path, Project] = {}
-        for name, project in self._ctx.projects.items():
+        for name, project in {**self._ctx.projects, **self._ctx.external_projects}.items():
             pp = Path(project.path)
             if self._top_level and pp == self._config_path:
                 self._malformed(

@@ -26,6 +26,7 @@ from west.commands import CommandError, Verbosity, WestCommand
 from west.configuration import Configuration
 from west.manifest import (
     _WEST_YML,
+    ExternalProject,
     ImportFlag,
     Manifest,
     ManifestImportFailed,
@@ -72,8 +73,11 @@ class _ProjectCommand(WestCommand):
 
         return [p for p in ret if self.manifest.is_active(p)]
 
-    def _projects(self, ids, only_cloned=False):
+    def _projects(self, ids, only_cloned=False, external=False):
+        # With external=True, also return external projects.
         try:
+            if external:
+                return get_projects_and_external(self.manifest, ids)
             return self.manifest.get_projects(ids, only_cloned=only_cloned)
         except ValueError as ve:
             if len(ve.args) != 2:
@@ -111,6 +115,10 @@ class _ProjectCommand(WestCommand):
     def _die_unknown(self, unknown):
         # Scream and die about unknown projects.
 
+        external = [u for u in unknown if self.manifest.get_external_project(u)]
+        if external:
+            self.die(f'"west {self.name}" does not support external projects: {" ".join(external)}')
+
         s = 's' if len(unknown) > 1 else ''
         names = ' '.join(unknown)
         self.die(
@@ -132,6 +140,9 @@ class _ProjectCommand(WestCommand):
         # Does not catch subprocess.CalledProcessError; callers decide
         # whether such failures are fatal.
         def sha_thunk(project):
+            if isinstance(project, ExternalProject):
+                return f'{"N/A":40}'
+
             self.die_if_no_git()
 
             if not project.is_cloned():
@@ -145,6 +156,9 @@ class _ProjectCommand(WestCommand):
                 return project.sha(MANIFEST_REV)
 
         def cloned_thunk(project):
+            if isinstance(project, ExternalProject):
+                return "external"
+
             self.die_if_no_git()
 
             return "cloned" if project.is_cloned() else "not-cloned"
@@ -189,7 +203,11 @@ class _ProjectCommand(WestCommand):
                 path=path,
                 abspath=apath,
                 posixpath=ppath,
-                revision=project.revision or 'N/A',
+                revision=(
+                    'external'
+                    if isinstance(project, ExternalProject)
+                    else project.revision or 'N/A'
+                ),
                 clone_depth=project.clone_depth or "None",
                 cloned=delay(cloned_thunk, project),
                 active=delay(active_thunk, project),
@@ -703,6 +721,9 @@ class List(_ProjectCommand):
 
 Note: To list only inactive projects you can use --inactive.
 
+External projects (from "external-projects:" in the manifest) are
+listed after the projects. West does not clone or update them.
+
 FORMAT STRINGS
 --------------
 
@@ -723,11 +744,12 @@ The following arguments are available:
 - abspath: absolute and normalized path to the project
 - posixpath: like abspath, but in posix style, that is, with '/'
   as the separator character instead of '\\'
-- revision: project's revision as it appears in the manifest
+- revision: project's revision as it appears in the manifest,
+  "external" for an external project
 - sha: project's revision as a SHA. Note that use of this requires
   that the project has been cloned.
 - cloned: "cloned" if the project has been cloned, "not-cloned"
-  otherwise
+  otherwise, "external" for an external project
 - active: "active" if the project is currently active, "inactive" otherwise
 - clone_depth: project clone depth if specified, "None" otherwise
 - groups: project groups, as a comma-separated list
@@ -768,7 +790,7 @@ The following arguments are available:
         if args.inactive and args.projects:
             self.parser.error('-i cannot be combined with an explicit project list')
 
-        for project in self._projects(args.projects):
+        for project in self._projects(args.projects, external=True):
             # Include the project based on the inactive flag. If the flag is
             # set, include only inactive projects. Otherwise, include only
             # active ones.
@@ -809,6 +831,7 @@ class ManifestCommand(_ProjectCommand):
             - --freeze: like --resolve, but with all project revisions
               converted to their current SHAs, based on the latest manifest-rev
               branches. All projects must be cloned (with "west update").
+              External projects have no revision and are printed as they are.
 
             - --validate: print an error and exit the process unsuccessfully
               if the current manifest cannot be successfully parsed.
@@ -910,7 +933,7 @@ class ManifestCommand(_ProjectCommand):
         '''
         ppaths = []
         untracked = []
-        for project in self._projects(None):
+        for project in self._projects(None, external=True):
             # We do not check for self.manifest.is_active(project) because
             # inactive projects are still considered "tracked directories".
             ppaths.append(Path(project.abspath))
@@ -1669,11 +1692,14 @@ class Update(_ProjectCommand):
             projects = self.toplevel_projects()
             assert self.has_manifest  # toplevel_projects() must ensure this.
         else:
-            projects = self._projects(self.args.projects)
+            projects = self._projects(self.args.projects, external=True)
 
         failed = []
         for project in projects:
             if isinstance(project, ManifestProject):
+                continue
+            if isinstance(project, ExternalProject):
+                self.inf(f'{project.name}: skipped, west does not update external projects')
                 continue
             try:
                 self.update(project)
@@ -2783,14 +2809,26 @@ def _head_ok(project):
     return project.git('show-ref --quiet --head /', check=False).returncode == 0
 
 
+def get_projects_and_external(manifest, ids):
+    # Like manifest.get_projects(ids), but also return external
+    # projects. Without ids, they come after the projects.
+
+    if not ids:
+        return [*manifest.get_projects([]), *manifest.external_projects]
+
+    external = [manifest.get_external_project(pid) for pid in ids]
+    other_ids = [pid for pid, ext in zip(ids, external, strict=True) if ext is None]
+    others = iter(manifest.get_projects(other_ids) if other_ids else [])
+    return [next(others) if ext is None else ext for ext in external]
+
+
 def projects_unknown(manifest, projects):
-    # Retrieve the projects with get_projects(project,
-    # only_cloned=False). Return a pair: (projects, unknown)
+    # Retrieve the projects with get_projects_and_external(). Return a pair: (projects, unknown)
     # containing either a projects list and None or None and a list of
     # unknown project IDs.
 
     try:
-        return (manifest.get_projects(projects, only_cloned=False), None)
+        return (get_projects_and_external(manifest, projects), None)
     except ValueError as ve:
         if len(ve.args) != 2:
             raise  # not directly raised by get_projects()
