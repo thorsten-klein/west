@@ -772,7 +772,7 @@ def test_external_projects(manifest_repo):
     m = MF()
 
     assert m.projects[1:] == []
-    ext = m.get_projects(['ext'])[0]
+    ext = m.get_external_project('ext')
     assert isinstance(ext, ExternalProject)
     assert ext.as_dict() == {
         'name': 'ext',
@@ -850,9 +850,9 @@ def test_external_project_import(manifest_repo, imp, expected):
 
     assert [p.name for p in m.projects[1:]] == expected
     if 'p1' in expected:
-        ext_project = m.get_projects(['ext'])[0]
+        ext_project = m.get_external_project('ext')
         assert ext_project.west_commands == ['west-commands.yml', 'more-commands.yml']
-        assert m.get_projects(['nested'])[0].path == 'mp/ext/nested'
+        assert m.get_external_project('nested').path == 'mp/ext/nested'
 
     # Like for projects, IGNORE_PROJECTS skips the import.
     assert MF(import_flags=ImportFlag.IGNORE_PROJECTS).projects[1:] == []
@@ -873,7 +873,7 @@ def test_external_project_name_wins_over_import(manifest_repo):
     m = MF()
 
     assert m.projects[1:] == []
-    assert m.get_projects(['p1'])[0].path == 'mp/vendored-p1'
+    assert m.get_external_project('p1').path == 'mp/vendored-p1'
 
 
 def test_external_project_import_errors(manifest_repo):
@@ -892,24 +892,60 @@ def test_external_project_import_errors(manifest_repo):
 
 
 def test_external_projects_get_projects(manifest_repo):
-    # Without project IDs, external projects come after the projects.
-    # They count as cloned.
+    # get_projects() does not return external projects.
     (Path(manifest_repo) / 'west.yml').write_text('''\
     manifest:
       external-projects:
-      - {name: ext, path: ext}
+      - {name: ext, path: libs/ext}
       projects:
       - {name: p1, url: u1}
     ''')
     m = MF()
 
-    assert [p.name for p in m.get_projects([])] == ['manifest', 'p1', 'ext']
-    assert [p.name for p in m.get_projects(['ext'], only_cloned=True)] == ['ext']
-    with pytest.raises(ValueError) as e:
-        m.get_projects([], only_cloned=True)
-    unknown, uncloned = e.value.args
-    assert unknown == []
-    assert 'ext' not in [p.name for p in uncloned]
+    assert [p.name for p in m.get_projects([])] == ['manifest', 'p1']
+    ext = m.external_projects[0]
+    for pid in ['ext', ext.abspath, Path(ext.abspath)]:
+        with pytest.raises(ValueError) as e:
+            m.get_projects([pid])
+        assert e.value.args == ([pid], [])
+        assert m.get_external_project(pid) is ext
+    assert m.get_external_project(ext.abspath, allow_paths=False) is None
+    assert m.get_external_project('p1') is None
+
+
+def test_external_projects_as_dict(manifest_repo):
+    # The resolved manifest gives the same external projects, also those
+    # from imports and from userdata.
+    mr = Path(manifest_repo)
+    (mr / 'ext').mkdir()
+    (mr / 'west.yml').write_text('''\
+    manifest:
+      group-filter: [-g]
+      external-projects:
+      - {name: ext, path: ext, import: true}
+      - {name: sibling, path: ../sibling, groups: [g]}
+      projects:
+      - {name: p, url: u, userdata: {external: vendored/p}}
+    ''')
+    (mr / 'ext' / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - {name: nested, path: nested, userdata: {external: not-used}}
+    ''')
+    m = MF()
+    paths = {p.name: p.path for p in m.external_projects}
+    assert paths == {
+        'ext': 'mp/ext',
+        'sibling': 'sibling',
+        'p': 'mp/vendored/p',
+        'nested': 'mp/ext/nested',
+    }
+
+    active = m.as_dict(active_only=True)['manifest']['external-projects']
+    assert 'sibling' not in [p['name'] for p in active]
+
+    (mr / 'west.yml').write_text(m.as_yaml())
+    assert {p.name: p.path for p in MF().external_projects} == paths
 
 
 def setup_userdata_external(manifest_repo, userdata):
@@ -976,7 +1012,7 @@ def test_userdata_external_self_import(manifest_repo):
     m = MF()
 
     assert m.projects[1:] == []
-    assert m.get_projects(['p'])[0].path == 'mp/vendored/p'
+    assert m.get_external_project('p').path == 'mp/vendored/p'
 
 
 @pytest.mark.parametrize('external', ['1', "''", '[a]', 'null'])

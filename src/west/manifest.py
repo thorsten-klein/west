@@ -1199,9 +1199,10 @@ class ExternalProject(Project):
     versions see a regular project there).
 
     West does not clone or update it, and it is not in
-    `Manifest.projects`, but `Manifest.get_projects` returns it. West
-    reads its ``west-commands:`` and ``import:`` from its folder, not
-    from git.
+    `Manifest.projects` or `Manifest.get_projects`. Use
+    `Manifest.external_projects` or `Manifest.get_external_project`.
+    West reads its ``west-commands:`` and ``import:`` from its folder,
+    not from git.
 
     In the manifest, ``path:`` is relative to the manifest file's
     folder. With ``userdata: {external: <path>}``, <path> is relative
@@ -1710,16 +1711,17 @@ class Manifest:
         *project_ids*.
 
         If *project_ids* is empty, a copy of ``self.projects``
-        attribute is returned as a list, followed by the
-        ``self.external_projects``. Otherwise, the returned list
+        attribute is returned as a list. Otherwise, the returned list
         has projects in the same order as *project_ids*.
+
+        External projects are not returned, and their IDs are unknown.
+        Use `external_projects` or `get_external_project` for them.
 
         ``ValueError`` is raised if:
 
             - *project_ids* contains unknown project IDs
 
-            - (with *only_cloned*) an uncloned project was found;
-              external projects are never uncloned
+            - (with *only_cloned*) an uncloned project was found
 
         The ``ValueError`` *args* attribute is a 2-tuple with a list
         of unknown *project_ids* at index 0, and a list of uncloned
@@ -1732,7 +1734,7 @@ class Manifest:
             names only, not paths
         :param only_cloned: raise an exception for uncloned projects
         '''
-        projects = [*self.projects, *self.external_projects]
+        projects = list(self.projects)
         unknown: list[PathType] = []  # project_ids with no Projects
         uncloned: list[Project] = []  # if only_cloned, the uncloned Projects
         ret: list[Project] = []  # result list of resolved Projects
@@ -1740,9 +1742,7 @@ class Manifest:
         # If no project_ids are specified, use all projects.
         if not project_ids:
             if only_cloned:
-                uncloned = [
-                    p for p in projects if not isinstance(p, ExternalProject) and not p.is_cloned()
-                ]
+                uncloned = [p for p in projects if not p.is_cloned()]
                 if uncloned:
                     raise ValueError(unknown, uncloned)
             return projects
@@ -1753,7 +1753,7 @@ class Manifest:
             project: Project | None = None
 
             if isinstance(pid, str):
-                project = self._projects_by_name.get(pid) or self._external_projects.get(pid)
+                project = self._projects_by_name.get(pid)
 
             if project is None and allow_paths:
                 project = self._projects_by_rpath.get(Path(pid).resolve())
@@ -1764,11 +1764,42 @@ class Manifest:
 
             ret.append(project)
 
-            if only_cloned and not isinstance(project, ExternalProject) and not project.is_cloned():
+            if only_cloned and not project.is_cloned():
                 uncloned.append(project)
 
         if unknown or (only_cloned and uncloned):
             raise ValueError(unknown, uncloned)
+        return ret
+
+    def get_external_project(
+        self, project_id: PathType, allow_paths: bool = True
+    ) -> ExternalProject | None:
+        '''Get the external project with the name or path *project_id*,
+        or None. Names are matched first, like in `get_projects`.
+
+        :param project_id: name, or (absolute or relative) path
+        :param allow_paths: if false, *project_id* is a name, not a path
+        '''
+        if isinstance(project_id, str):
+            if project_id in self._external_projects:
+                return self._external_projects[project_id]
+            if project_id in self._projects_by_name:
+                return None
+
+        if allow_paths:
+            rpath = Path(project_id).resolve()
+            for project in self.external_projects:
+                if project.abspath and Path(project.abspath).resolve() == rpath:
+                    return project
+
+        return None
+
+    def _external_as_dict(self, project: ExternalProject) -> dict:
+        # In the manifest, the path is relative to the manifest file.
+        ret = project.as_dict()
+        if project.abspath and self.abspath:
+            path = os.path.relpath(project.abspath, Path(self.abspath).parent)
+            ret['path'] = Path(path).as_posix()
         return ret
 
     def _as_dict_helper(
@@ -1786,6 +1817,11 @@ class Manifest:
         projects = list(self.projects)
         del projects[MANIFEST_PROJECT_INDEX]
         project_dicts = [pdict(p) for p in projects if pfilter is None or pfilter(p)]
+        external_dicts = [
+            self._external_as_dict(p)
+            for p in self.external_projects
+            if pfilter is None or pfilter(p)
+        ]
 
         # This relies on insertion-ordered dictionaries for
         # predictability, which is a CPython 3.6 implementation detail
@@ -1805,6 +1841,8 @@ class Manifest:
         if self.group_filter:
             r['manifest']['group-filter'] = self.group_filter
         r['manifest']['projects'] = project_dicts
+        if external_dicts:
+            r['manifest']['external-projects'] = external_dicts
         r['manifest']['self'] = self.projects[MANIFEST_PROJECT_INDEX].as_dict()
 
         return r
@@ -1829,6 +1867,7 @@ class Manifest:
 
         The value is "frozen" in that all project revisions are the
         full SHAs pointed to by `QUAL_MANIFEST_REV_BRANCH` references.
+        External projects have no revision, so they are not frozen.
 
         Like `as_dict`, the result is stamped with the current
         `SCHEMA_VERSION`.
@@ -1912,8 +1951,7 @@ class Manifest:
     @property
     def external_projects(self) -> list[ExternalProject]:
         '''The `ExternalProject` objects of the manifest. They are not in
-        `projects`. `get_projects` returns them after the projects, or
-        finds them by name.'''
+        `projects`, and `get_projects` does not return them.'''
         return list(self._external_projects.values())
 
     def is_active(self, project: Project, extra_filter: Iterable[str] | None = None) -> bool:
@@ -2685,11 +2723,15 @@ class Manifest:
         have_imports = []
         names = {pd['name'] for pd in manifest['projects'] if not self._is_userdata_external(pd)}
         epds = [
-            *(manifest.get('external-projects') or []),
-            *(pd for pd in manifest['projects'] if self._is_userdata_external(pd)),
+            *((epd, None) for epd in manifest.get('external-projects') or []),
+            *(
+                (pd, _userdata_external(pd))
+                for pd in manifest['projects']
+                if self._is_userdata_external(pd)
+            ),
         ]
-        for epd in epds:
-            project = self._load_external_project(epd)
+        for epd, userdata_path in epds:
+            project = self._load_external_project(epd, userdata_path)
             name = project.name
 
             if name in names:
@@ -2718,8 +2760,10 @@ class Manifest:
         externals = self._ctx.userdata_externals
         return externals is None or pd['name'] in externals
 
-    def _load_external_project(self, epd: dict) -> ExternalProject:
+    def _load_external_project(self, epd: dict, userdata_path: str | None) -> ExternalProject:
         # epd = external project data from the manifest
+        # userdata_path = <path> of "userdata: {external: <path>}" if epd
+        # is from "projects:", None if it is from "external-projects:"
 
         name = epd['name']
         if name == 'manifest':
@@ -2729,7 +2773,6 @@ class Manifest:
         # "external-projects:"), or to the repository of the manifest
         # file (of "userdata: {external: <path>}"). If the data come
         # from git, use the project folder instead.
-        userdata_path = _userdata_external(epd)
         raw_path = userdata_path or epd['path']
         manifest_dir: Path | None
         if self._ctx.current_abspath and userdata_path is None:

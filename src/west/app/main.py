@@ -834,16 +834,18 @@ class WestApp:
             if rel_zb_config is None:
                 # Try to find a project named 'zephyr', or with path
                 # 'zephyr' inside the workspace.
-                projects = None
-                try:
-                    projects = manifest.get_projects(['zephyr'], allow_paths=False)
-                except ValueError:
+                # External projects count as well.
+                zephyr = None
+                for pid, allow_paths in (('zephyr', False), (Path(topdir) / 'zephyr', True)):
+                    zephyr = manifest.get_external_project(pid, allow_paths=allow_paths)
+                    if zephyr:
+                        break
                     try:
-                        projects = manifest.get_projects([Path(topdir) / 'zephyr'])
+                        zephyr = manifest.get_projects([pid], allow_paths=allow_paths)[0]
+                        break
                     except ValueError:
                         pass
-                if projects:
-                    zephyr = projects[0]
+                if zephyr:
                     config.set('zephyr.base', zephyr.path)
                     rel_zb_config = zephyr.path
             if rel_zb_config is not None:

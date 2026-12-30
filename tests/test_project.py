@@ -155,7 +155,54 @@ def test_list_external_projects(west_update_tmpdir):
 
     actual = cmd(_list_f('{name} {revision} {path} {cloned} {sha}'))
     assert actual.splitlines()[-1].split() == ['ext', 'external', 'zephyr/ext', 'external', 'N/A']
-    assert cmd(_list_f('{name} {url}') + ['ext']).strip() == 'ext N/A'
+    for pid in ['ext', 'zephyr/ext']:
+        assert cmd(_list_f('{name} {url}') + [pid]).strip() == 'ext N/A'
+    names = cmd(_list_f('{name}') + ['ext', 'manifest', 'net-tools']).split()
+    assert names == ['ext', 'manifest', 'net-tools']
+
+    # The other commands need a git project.
+    assert 'does not support external projects: ext' in cmd_raises('diff ext', SystemExit)[1]
+
+
+def test_freeze_external_project(west_update_tmpdir):
+    # External projects have no SHA, but they are in the frozen manifest.
+    with open(Path(west_update_tmpdir) / 'zephyr' / 'west.yml', 'a') as f:
+        f.write('  external-projects: [{name: ext, path: libs/ext}]\n')
+
+    frozen = yaml.safe_load(cmd('manifest --freeze'))
+    assert frozen['manifest']['external-projects'] == [{'name': 'ext', 'path': 'libs/ext'}]
+
+
+@pytest.mark.parametrize('name', ['zephyr', 'other'])
+def test_zephyr_base_external_project(west_init_tmpdir, monkeypatch, name):
+    # An external project can be the default for zephyr.base.
+    monkeypatch.delenv('ZEPHYR_BASE')
+    topdir = Path(west_init_tmpdir)
+    (topdir / 'zephyr').rename(topdir / 'app')
+    cmd('config manifest.path app')
+    (topdir / 'app' / 'west.yml').write_text(
+        f'manifest:\n  self: {{west-commands: cmds.yml}}\n'
+        f'  external-projects: [{{name: {name}, path: ../zephyr}}]\n'
+    )
+    (topdir / 'app' / 'cmds.yml').write_text(
+        'west-commands: [{file: c.py, commands: [{name: ext-cmd, class: C}]}]\n'
+    )
+    (topdir / 'app' / 'c.py').write_text(
+        textwrap.dedent('''\
+            from west.commands import WestCommand
+            class C(WestCommand):
+                def __init__(self):
+                    super().__init__('ext-cmd', 'help', 'description')
+                def do_add_parser(self, parser_adder):
+                    return parser_adder.add_parser(self.name)
+                def do_run(self, args, unknown):
+                    pass
+            ''')
+    )
+
+    # West sets zephyr.base when it runs an extension command.
+    cmd('ext-cmd')
+    assert cmd('config zephyr.base').strip() == 'zephyr'
 
 
 @pytest.mark.parametrize('has_import', [False, True])
@@ -170,6 +217,7 @@ def test_update_external_project(west_init_tmpdir, has_import):
     )
 
     assert 'ext: skipped' in cmd('update ext')
+    assert 'ext: skipped' in cmd('update zephyr/ext')
     cmd('update')
     assert list((zephyr / 'ext').iterdir()) == []
 
