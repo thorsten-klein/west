@@ -1190,8 +1190,9 @@ class ExternalProject(Project):
     '''A project from ``external-projects:`` in the manifest.
 
     West does not clone or update it, and it is not in
-    `Manifest.projects`. West reads its ``west-commands:`` and
-    ``import:`` from its folder, not from git.
+    `Manifest.projects`, but `Manifest.get_projects` returns it. West
+    reads its ``west-commands:`` and ``import:`` from its folder, not
+    from git.
 
     In the manifest, ``path:`` is relative to the manifest file's
     folder. Here, ``path`` is relative to topdir, like `Project.path`.
@@ -1660,14 +1661,16 @@ class Manifest:
         *project_ids*.
 
         If *project_ids* is empty, a copy of ``self.projects``
-        attribute is returned as a list. Otherwise, the returned list
+        attribute is returned as a list, followed by the
+        ``self.external_projects``. Otherwise, the returned list
         has projects in the same order as *project_ids*.
 
         ``ValueError`` is raised if:
 
             - *project_ids* contains unknown project IDs
 
-            - (with *only_cloned*) an uncloned project was found
+            - (with *only_cloned*) an uncloned project was found;
+              external projects are never uncloned
 
         The ``ValueError`` *args* attribute is a 2-tuple with a list
         of unknown *project_ids* at index 0, and a list of uncloned
@@ -1680,7 +1683,7 @@ class Manifest:
             names only, not paths
         :param only_cloned: raise an exception for uncloned projects
         '''
-        projects = list(self.projects)
+        projects = [*self.projects, *self.external_projects]
         unknown: list[PathType] = []  # project_ids with no Projects
         uncloned: list[Project] = []  # if only_cloned, the uncloned Projects
         ret: list[Project] = []  # result list of resolved Projects
@@ -1688,7 +1691,9 @@ class Manifest:
         # If no project_ids are specified, use all projects.
         if not project_ids:
             if only_cloned:
-                uncloned = [p for p in projects if not p.is_cloned()]
+                uncloned = [
+                    p for p in projects if not isinstance(p, ExternalProject) and not p.is_cloned()
+                ]
                 if uncloned:
                     raise ValueError(unknown, uncloned)
             return projects
@@ -1710,7 +1715,7 @@ class Manifest:
 
             ret.append(project)
 
-            if only_cloned and not project.is_cloned():
+            if only_cloned and not isinstance(project, ExternalProject) and not project.is_cloned():
                 uncloned.append(project)
 
         if unknown or (only_cloned and uncloned):
@@ -1858,7 +1863,8 @@ class Manifest:
     @property
     def external_projects(self) -> list[ExternalProject]:
         '''The `ExternalProject` objects of the manifest. They are not in
-        `projects`. `get_projects` finds them by name.'''
+        `projects`. `get_projects` returns them after the projects, or
+        finds them by name.'''
         return list(self._external_projects.values())
 
     def is_active(self, project: Project, extra_filter: Iterable[str] | None = None) -> bool:

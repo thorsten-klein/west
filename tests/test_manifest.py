@@ -891,6 +891,27 @@ def test_external_project_import_errors(manifest_repo):
         M('  external-projects: [{name: ext, path: ext, import: true}]')
 
 
+def test_external_projects_get_projects(manifest_repo):
+    # Without project IDs, external projects come after the projects.
+    # They count as cloned.
+    (Path(manifest_repo) / 'west.yml').write_text('''\
+    manifest:
+      external-projects:
+      - {name: ext, path: ext}
+      projects:
+      - {name: p1, url: u1}
+    ''')
+    m = MF()
+
+    assert [p.name for p in m.get_projects([])] == ['manifest', 'p1', 'ext']
+    assert [p.name for p in m.get_projects(['ext'], only_cloned=True)] == ['ext']
+    with pytest.raises(ValueError) as e:
+        m.get_projects([], only_cloned=True)
+    unknown, uncloned = e.value.args
+    assert unknown == []
+    assert 'ext' not in [p.name for p in uncloned]
+
+
 #########################################
 # Tests for the manifest repository
 

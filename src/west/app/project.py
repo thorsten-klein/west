@@ -783,11 +783,7 @@ The following arguments are available:
         if args.inactive and args.projects:
             self.parser.error('-i cannot be combined with an explicit project list')
 
-        projects = self._projects(args.projects)
-        if not args.projects:
-            projects = [*projects, *self.manifest.external_projects]
-
-        for project in projects:
+        for project in self._projects(args.projects):
             # Include the project based on the inactive flag. If the flag is
             # set, include only inactive projects. Otherwise, include only
             # active ones.
