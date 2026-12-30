@@ -148,6 +148,32 @@ def test_list(west_update_tmpdir):
         cmd('list NOT_A_PROJECT')
 
 
+def test_list_external_projects(west_update_tmpdir):
+    # External projects are listed after the projects.
+    with open(Path(west_update_tmpdir) / 'zephyr' / 'west.yml', 'a') as f:
+        f.write('  external-projects: [{name: ext, path: ext}]\n')
+
+    actual = cmd(_list_f('{name} {revision} {path} {cloned} {sha}'))
+    assert actual.splitlines()[-1].split() == ['ext', 'external', 'zephyr/ext', 'external', 'N/A']
+    assert cmd(_list_f('{name} {url}') + ['ext']).strip() == 'ext N/A'
+
+
+@pytest.mark.parametrize('has_import', [False, True])
+def test_update_external_project(west_init_tmpdir, has_import):
+    # External projects are skipped, also if they are given by name.
+    zephyr = Path(west_init_tmpdir) / 'zephyr'
+    (zephyr / 'ext').mkdir()
+    (zephyr / 'sub.yml').write_text('manifest: {}\n')
+    self_import = '  self: {import: sub.yml}\n' if has_import else ''
+    (zephyr / 'west.yml').write_text(
+        f'manifest:\n{self_import}  external-projects: [{{name: ext, path: ext}}]\n'
+    )
+
+    assert 'ext: skipped' in cmd('update ext')
+    cmd('update')
+    assert list((zephyr / 'ext').iterdir()) == []
+
+
 def test_list_manifest(west_update_tmpdir):
     # The manifest's "self: path:" should only be used to print
     # path-type format strings with --manifest-path-from-yaml.
